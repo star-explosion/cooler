@@ -1,0 +1,92 @@
+name: Compare balance_cooler results, elapsed time and peak allocations
+on:
+  push:
+    branches: ['verify/balance-0580aa5']
+permissions:
+  contents: read
+jobs:
+  balance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 0580aa51f0c071235220748c54719bf432a35374
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 0580aa51f0c071235220748c54719bf432a35374
+          test "$(git rev-parse HEAD^)" = 6a041d9c7a24e6589c156fe5b3054d433c4b3103
+          git diff --exit-code HEAD^ HEAD -- tests/data
+          git diff --check HEAD^ HEAD
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Run balancing tests on the submitted revision
+        run: |
+          uv sync --locked
+          uv run --locked pytest -q --no-cov tests/test_balance.py tests/test_balance_regressions.py
+      - name: Compare complete balance_cooler calls with on-disk inputs
+        run: |
+          uv run --locked python -u - <<'PY'
+          import gc, platform, statistics, subprocess, time, tracemalloc, types
+          from pathlib import Path
+          import cooler, h5py, numpy as np
+          from cooler import _balance as current
+          print("ENV", platform.python_version(), np.__version__, h5py.__version__, current.__file__)
+          path="src/cooler/_balance.py"
+          assert Path(current.__file__).resolve()==Path(path).resolve()
+          assert cooler.balance_cooler is current.balance_cooler
+          code=subprocess.check_output(["git", "show", "HEAD^:"+path],text=True)
+          before=types.ModuleType("cooler._balance_before")
+          before.__package__="cooler"
+          exec(compile(code, "parent/"+path, "exec"),before.__dict__)
+          methods=[before.balance_cooler, cooler.balance_cooler]
+          def match(expected, actual):
+              a, b = expected
+              c, d = actual
+              np.testing.assert_array_equal(a, c, strict=True)
+              assert b.keys()==d.keys()
+              for key in b:
+                  np.testing.assert_array_equal(np.asarray(b[key]),np.asarray(d[key]),strict=True,err_msg=key)
+          for name in ["hg19.GM12878-MboI.matrix.2000kb.cool","yeast.10kb.cool"]:
+              fp='tests/data/'+name
+              clr=cooler.Cooler(fp)
+              with h5py.File(fp) as f:
+                  counts=f['pixels/count'][:]
+              print('INPUT',name,clr.shape,clr.info['nnz'],clr.storage_mode,counts.dtype)
+              for params in [{},dict(ignore_diags=0),dict(cis_only=True,tol=1e-2),dict(trans_only=True,tol=1e-2),dict(chunksize=10000 if name.startswith("hg") else 200000)]:
+                  ref=methods[0](clr,**params)
+                  match(ref,methods[1](clr,**params))
+                  print('CONTROL',name,params,'weights and stats identical. finite',np.isfinite(ref[0]).sum(),'converged',np.all(ref[1]['converged']))
+                  if params:
+                      continue
+                  timings=[[],[]]
+                  for r in range(8):
+                      for i in (r%2,1-r%2):
+                          gc.collect()
+                          start=time.perf_counter()
+                          val=methods[i](clr)
+                          timings[i].append(1000*(time.perf_counter()-start))
+                          match(ref,val)
+                  peaks=[[],[]]
+                  for r in range(2):
+                      for i in (r,1-r):
+                          gc.collect()
+                          tracemalloc.start()
+                          val=methods[i](clr)
+                          peaks[i].append(tracemalloc.get_traced_memory()[1]/2**20)
+                          tracemalloc.stop()
+                          match(ref,val)
+                  print('SAMPLES',name,[[round(x,2) for x in series] for series in timings],peaks)
+                  print('RESULT',name,'median ms',*[round(statistics.median(x),3) for x in timings],'median traced MiB',*[round(statistics.median(x),3) for x in peaks])
+              with h5py.File(fp) as f:
+                  np.testing.assert_array_equal(f['pixels/count'][:],counts,strict=True)
+              print('CONTROL',name,'source counts unchanged')
+          PY
