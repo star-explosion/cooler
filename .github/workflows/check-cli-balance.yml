@@ -1,0 +1,103 @@
+name: Verify single and parallel CLI writes and source integrity
+on:
+  push:
+    branches: ['verify/cli-persisted-weights-0580aa5']
+permissions:
+  contents: read
+jobs:
+  balance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 0580aa51f0c071235220748c54719bf432a35374
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 0580aa51f0c071235220748c54719bf432a35374
+          test "$(git rev-parse HEAD^)" = 6a041d9c7a24e6589c156fe5b3054d433c4b3103
+          git diff --exit-code HEAD^ HEAD -- tests/data
+          git diff --check HEAD^ HEAD
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Run balancing tests on the submitted revision
+        run: |
+          uv sync --locked
+          uv run --locked pytest -q --no-cov tests/test_balance.py tests/test_balance_regressions.py
+      - name: Compare CLI writes from fresh processes and unchanged source datasets
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/baseline" HEAD^
+          uv run --locked python -u - <<'PY'
+          from pathlib import Path
+          import os, sys, shutil, platform, subprocess
+          import numpy as np, h5py
+          here=Path.cwd()
+          tmp=Path(os.environ["RUNNER_TEMP"])
+          roots=[tmp/"baseline",here]
+          print("ENV",platform.python_version(),np.__version__,h5py.__version__)
+          for rev,root in zip(["HEAD^","HEAD"],roots):
+              env=dict(os.environ,PYTHONPATH=str(root/"src"),PYTHONDONTWRITEBYTECODE="1")
+              path=subprocess.check_output([sys.executable,"-c","import cooler._balance as b; print(b.__file__)"],env=env,cwd=tmp,text=True).strip()
+              assert Path(path).resolve()==root/"src/cooler/_balance.py", path
+              assert Path(path).read_bytes()==subprocess.check_output(["git","show",rev+":src/cooler/_balance.py"])
+              print("CHECK",rev,path)
+          def run(src,variant,workers,size,opts):
+              dst=tmp/("copy%d.cool"%variant)
+              shutil.copyfile(src,dst)
+              env=dict(os.environ,PYTHONPATH=str(roots[variant]/"src"),PYTHONDONTWRITEBYTECODE="1")
+              cmd=[sys.executable,"-m","cooler","balance","--name","check_weight","--nproc",str(workers),"--chunksize",str(size),"--convergence-policy","error",*opts,str(dst)]
+              result=subprocess.run(cmd,env=env,cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=135)
+              if result.returncode:
+                  print(result.stdout[-1600:])
+                  result.check_returncode()
+              with h5py.File(src) as reference,h5py.File(dst) as output:
+                  for group in ["pixels","bins","chroms","indexes"]:
+                      assert set(output[group])==set(reference[group])|({"check_weight"} if group=="bins" else set())
+                      for col in reference[group]:
+                          np.testing.assert_array_equal(reference[group][col][:],output[group][col][:],strict=True,err_msg=group+"/"+col)
+                  arr=output["bins/check_weight"]
+                  stats=dict(arr.attrs)
+                  assert np.all(stats['converged']) and np.isfinite(arr[:]).any()
+                  return {"weights":arr[:],**stats}
+          def compare(a,b,serial):
+              assert a.keys()==b.keys()
+              delta={}
+              for k in a:
+                  x,y=np.asarray(a[k]),np.asarray(b[k])
+                  assert x.shape==y.shape and x.dtype==y.dtype
+                  if serial or x.dtype.kind!='f':
+                      np.testing.assert_array_equal(x,y,strict=True,err_msg=k)
+                  else:
+                      np.testing.assert_allclose(x,y,rtol=1e-11,atol=1e-13,equal_nan=True,err_msg=k)
+                      if not np.array_equal(x,y,equal_nan=True):
+                          delta[k]=float(np.nanmax(abs(x-y)))
+              return delta
+          for name,size in [('hg19.GM12878-MboI.matrix.2000kb.cool',6001),('yeast.10kb.cool',130001)]:
+              src=here/'tests/data'/name
+              with h5py.File(src) as f:
+                  ix=f["pixels/bin1_id"][:]
+                  diag=ix==f["pixels/bin2_id"][:]
+                  assert len(ix)>4*size and diag.any() and not diag.all()
+                  print('INPUT',name,len(ix),int(diag.sum()),size)
+              for opts in [[],['--ignore-diags','0']]:
+                  ref=run(src,0,1,size,opts)
+                  other=run(src,1,1,size,opts)
+                  compare(ref,other,True)
+                  print('CHECK serial',name,opts,'exact',sorted(ref),int(np.isfinite(ref['weights']).sum()))
+                  old1=run(src,0,2,size,opts)
+                  new1=run(src,1,2,size,opts)
+                  new2=run(src,1,2,size,opts)
+                  old2=run(src,0,2,size,opts)
+                  for label,x,y in [('old-repeat',old1,old2),('new-repeat',new1,new2),('pair1',old1,new1),('pair2',old2,new2),('serial-old',ref,old1),('serial-new',ref,new1)]:
+                      print("RESULT",name,opts,label,"absolute differences",compare(x,y,False))
+                  print("CONTROL",name,opts,"six CLI writes converged, all existing datasets unchanged")
+          PY
+          git diff --exit-code -- src tests
